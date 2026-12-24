@@ -4,6 +4,7 @@ Upload metal surface image(s) -> defect type + confidence + verdict.
 History is session-only (HF Space storage is ephemeral); export CSV.
 """
 import csv
+import hashlib
 import io
 from pathlib import Path
 
@@ -15,11 +16,18 @@ from inference import inspect_image, model_status
 
 SAMPLES = sorted((Path(__file__).parent / "samples").glob("*.jpg"))
 VERDICT_EMOJI = {"PASS": "✅", "REVIEW": "⚠️", "FAIL": "❌"}
+VERDICT_HINDI = {"PASS": "PASS — ठीक है / OK", "REVIEW": "REVIEW — इंसान देखे / Human check",
+                 "FAIL": "FAIL — खराब है / Defect found"}
+VERDICT_COLOR = {"PASS": "#137333", "REVIEW": "#b06000", "FAIL": "#b3261e"}
+DEFECT_HINDI = {"crazing": "crazing (बारीक दरारें)", "inclusion": "inclusion (अंदर गंदगी/कण)",
+                "patches": "patches (धब्बे)", "pitted_surface": "pitted_surface (छोटे गड्ढे)",
+                "rolled-in_scale": "rolled-in_scale (दबी हुई परत)",
+                "scratches": "scratches (खरोंच)"}
 
 st.set_page_config(page_title="Industrial Defect Inspection", layout="wide")
 st.title("🔍 Industrial Defect Inspection — Metal Surface")
-st.caption("Prototype for Indian manufacturing. Upload a metal surface photo; "
-           "the model names the defect type. Confidence ≥ 0.60 **FAIL**, "
+st.caption("Prototype for Indian manufacturing. Camera se photo kheenchon ya upload karo; "
+           "model defect type batayega. Confidence ≥ 0.60 **FAIL**, "
            "< 0.60 **REVIEW** (human check). **PASS is never auto-issued** — "
            "training data (NEU) has no defect-free class.")
 
@@ -38,6 +46,13 @@ else:
     st.caption(f"Loaded {status.get('model_path')} "
                f"({status.get('model_size')} bytes) · {status.get('versions')}")
 
+st.subheader("📷 Camera se check karo / Live camera check")
+st.caption("Piece ko safed kagaz/plate par rakho, achhi roshni mein photo kheenchon. "
+           "Photo lete hi turant result aayega. / Place the part on white paper/plate "
+           "in good light; result appears immediately after capture.")
+camera_photo = st.camera_input("📷 Photo kheenchon / Take photo")
+
+st.subheader("Ya photo upload karo / Or upload")
 uploaded = st.file_uploader("Upload image(s)", type=["jpg", "jpeg", "png", "bmp", "webp"],
                             accept_multiple_files=True)
 
@@ -46,6 +61,12 @@ run_upload = col1.button("Inspect uploaded", type="primary", disabled=not upload
 run_samples = col2.button("Try sample images", disabled=not SAMPLES)
 
 items = []
+if camera_photo is not None:
+    data = camera_photo.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    if st.session_state.get("last_camera_hash") != digest:
+        st.session_state["last_camera_hash"] = digest
+        items = [("camera-photo.jpg", data)]
 if run_upload:
     items = [(f.name, f.getvalue()) for f in uploaded]
 elif run_samples:
@@ -74,9 +95,17 @@ for r in st.session_state.get("last", []):
                           caption=r["filename"], use_container_width=True)
         except Exception:
             img_col.write(r["filename"])
-        info_col.markdown(f"### {VERDICT_EMOJI[r['verdict']]} {r['verdict']} — {r['filename']}")
-        info_col.write(f"**Defect type:** `{r['defect_type']}` · "
-                       f"**Confidence:** {r['confidence']}")
+        conf_pct = (f"{r['confidence'] * 100:.0f}%" if isinstance(r["confidence"], (int, float))
+                    else "—")
+        info_col.markdown(
+            f"<div style='background:{VERDICT_COLOR[r['verdict']]};color:white;"
+            f"padding:18px;border-radius:12px;text-align:center;font-size:34px;"
+            f"font-weight:800;line-height:1.2'>"
+            f"{VERDICT_EMOJI[r['verdict']]} {VERDICT_HINDI[r['verdict']]}</div>",
+            unsafe_allow_html=True)
+        info_col.markdown(f"### Defect / खराबी: {DEFECT_HINDI.get(r['defect_type'], r['defect_type'])}")
+        info_col.markdown(f"### Bharosa / Confidence: {conf_pct}")
+        info_col.caption(r["filename"])
         if r["class_probabilities"]:
             info_col.bar_chart(pd.Series(r["class_probabilities"]))
 
