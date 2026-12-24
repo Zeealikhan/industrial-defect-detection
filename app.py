@@ -135,7 +135,24 @@ for r in st.session_state.get("last", []):
             else:
                 info_col.error(f"Record save nahi hua: {err}")
         if r["class_probabilities"]:
-            info_col.bar_chart(pd.Series(r["class_probabilities"]))
+            order = ["crazing", "inclusion", "patches", "pitted_surface",
+                     "rolled-in_scale", "scratches"]
+            probs = {c: float(r["class_probabilities"].get(c, 0.0)) for c in order}
+            ranked = sorted(probs.items(), key=lambda kv: kv[1], reverse=True)
+            info_col.markdown("#### Sab 6 defect ka andaza / All 6 defect probabilities")
+            info_col.caption("Ye % defect ki matra nahi hai. Ye model ke vote ka "
+                             "hisaab hai, sab milakar 100%. Sabse zyada % wala upar hai. / "
+                             "Percentages are model vote share, not amount of defect.")
+            chart_df = pd.DataFrame(
+                {"Defect": [DEFECT_HINDI.get(c, c) for c, _ in ranked],
+                 "Percent (%)": [round(v * 100, 1) for _, v in ranked]}
+            ).set_index("Defect")
+            info_col.bar_chart(chart_df, horizontal=True)
+            for cls, prob in ranked:
+                info_col.markdown(f"**{DEFECT_HINDI.get(cls, cls)} — {prob * 100:.1f}%**")
+                info_col.progress(min(max(prob, 0.0), 1.0))
+        else:
+            info_col.caption("6 defect probabilities demo mode mein nahi milti.")
 
 st.divider()
 st.subheader("📊 Report / Aaj ka hisaab")
