@@ -1,9 +1,6 @@
-# Pinned to the exact environment the model was trained/tested in
-# (Python 3.12, scikit-learn 1.10.0, numpy 2.5.5). Pickled sklearn models
-# are version-sensitive; do not loosen these without re-testing the load.
+# Final 7-category app: binary RandomForest assets parsed with numpy,
+# no scikit-learn / pandas needed at runtime.
 streamlit==1.69.0
 numpy==2.5.5
 scipy==1.18.1
-scikit-learn==1.10.0
 Pillow==13.0.0
-pandas==3.1.2

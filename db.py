@@ -1,44 +1,45 @@
-"""Inspection record persistence: Supabase (free tier) via REST, with a
-graceful local SQLite fallback.
+"""Inspection record persistence: Supabase via REST, local SQLite fallback.
 
-No secrets are hardcoded. Supabase is used only when both SUPABASE_URL and
-SUPABASE_KEY are present (Streamlit st.secrets or environment variables).
-Otherwise records go to a local SQLite file, which on Streamlit Cloud is
-ephemeral (lost on reboot) but keeps the app fully working for a demo/pilot.
+2026-12-25: every capture is stored, including RETAKE, with category,
+category confidence, detection score/reason, all-class probabilities,
+manual/auto note and a small JPEG thumbnail (base64 text). Local SQLite
+migrates in place (ADD COLUMN). Supabase needs the extra columns from
+SETUP_DATABASE.md; if they are missing, saving falls back to the legacy
+field subset and reports it, so history is never lost mid-shift.
 
-Setup steps for the owner: see SETUP_DATABASE.md.
-
-Record fields: created_at (ISO-8601 UTC), karkhana, source
-(camera/upload/sample), filename, verdict, defect_type, confidence, mode.
+No secrets hardcoded: Supabase only when SUPABASE_URL + SUPABASE_KEY are
+in Streamlit secrets or environment. Local SQLite on Streamlit Cloud is
+ephemeral (lost on reboot).
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sqlite3
-import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 TABLE = "inspections"
-FIELDS = ("created_at", "karkhana", "source", "filename",
-          "verdict", "defect_type", "confidence", "mode")
+FIELDS = ("created_at", "karkhana", "source", "filename", "verdict",
+          "defect_type", "confidence", "mode", "category",
+          "category_confidence", "detection_score", "detection_reason",
+          "probabilities", "note", "thumbnail_b64")
+LEGACY_FIELDS = FIELDS[:8]
+_COLUMN_TYPES = {"confidence": "REAL", "category_confidence": "REAL",
+                 "detection_score": "REAL"}
 
 
 def get_config(secrets=None) -> dict:
-    """Return {'url':..., 'key':...} from st.secrets-like mapping or env.
-
-    Empty dict means Supabase is not configured -> local fallback.
-    """
     url = key = None
     if secrets is not None:
         try:
             url = secrets.get("SUPABASE_URL")
             key = secrets.get("SUPABASE_KEY")
         except Exception:
-            url = key = None  # no secrets file at all: fall through to env
+            url = key = None
     url = url or os.environ.get("SUPABASE_URL")
     key = key or os.environ.get("SUPABASE_KEY")
     if url and key:
@@ -47,6 +48,7 @@ def get_config(secrets=None) -> dict:
 
 
 def make_record(result: dict, source: str, karkhana: str) -> dict:
+    thumb = result.get("crop_jpeg")
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
         "karkhana": (karkhana or "").strip(),
@@ -55,43 +57,30 @@ def make_record(result: dict, source: str, karkhana: str) -> dict:
         "verdict": result.get("verdict", "REVIEW"),
         "defect_type": result.get("defect_type", ""),
         "confidence": result.get("confidence"),
-        "mode": result.get("mode", ""),
+        "mode": result.get("note", ""),
+        "category": result.get("category") or "",
+        "category_confidence": result.get("category_confidence"),
+        "detection_score": result.get("detection_score"),
+        "detection_reason": result.get("detection_reason", ""),
+        "probabilities": json.dumps(result.get("class_probabilities", {})),
+        "note": result.get("note", ""),
+        "thumbnail_b64": base64.b64encode(thumb).decode() if thumb else "",
     }
 
 
-# ---------------------------------------------------------------- Supabase
-def _supabase_request(config: dict, method: str, path: str, body=None):
+def _supabase_request(config, method, path, body=None):
     req = urllib.request.Request(
-        f"{config['url']}/rest/v1/{path}",
-        method=method,
+        f"{config['url']}/rest/v1/{path}", method=method,
         data=json.dumps(body).encode() if body is not None else None,
-        headers={
-            "apikey": config["key"],
-            "Authorization": f"Bearer {config['key']}",
-            "Content-Type": "application/json",
-            "Prefer": "return=representation",
-        },
-    )
+        headers={"apikey": config["key"],
+                 "Authorization": f"Bearer {config['key']}",
+                 "Content-Type": "application/json",
+                 "Prefer": "return=representation"})
     with urllib.request.urlopen(req, timeout=10) as resp:
         raw = resp.read().decode()
         return json.loads(raw) if raw else []
 
 
-def _save_supabase(config: dict, record: dict) -> None:
-    _supabase_request(config, "POST", TABLE, record)
-
-
-def _fetch_supabase(config: dict, limit: int) -> list:
-    query = urllib.parse.urlencode({
-        "select": ",".join(FIELDS),
-        "order": "created_at.desc",
-        "limit": str(limit),
-    })
-    rows = _supabase_request(config, "GET", f"{TABLE}?{query}")
-    return rows if isinstance(rows, list) else []
-
-
-# ------------------------------------------------------------------- local
 def _local_db_path() -> Path:
     override = os.environ.get("INSPECTIONS_DB")
     if override:
@@ -110,15 +99,19 @@ def _local_db_path() -> Path:
 def _local_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(_local_db_path())
     conn.row_factory = sqlite3.Row
-    conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {TABLE} ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "created_at TEXT, karkhana TEXT, source TEXT, filename TEXT, "
-        "verdict TEXT, defect_type TEXT, confidence REAL, mode TEXT)")
+    cols = ", ".join(f"{f} {_COLUMN_TYPES.get(f, 'TEXT')}" for f in FIELDS)
+    conn.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} "
+                 f"(id INTEGER PRIMARY KEY AUTOINCREMENT, {cols})")
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({TABLE})")}
+    for f in FIELDS:
+        if f not in existing:
+            conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {f} "
+                         f"{_COLUMN_TYPES.get(f, 'TEXT')}")
+    conn.commit()
     return conn
 
 
-def _save_local(record: dict) -> None:
+def _save_local(record):
     with _local_conn() as conn:
         conn.execute(
             f"INSERT INTO {TABLE} ({','.join(FIELDS)}) "
@@ -126,30 +119,34 @@ def _save_local(record: dict) -> None:
             [record.get(f) for f in FIELDS])
 
 
-def _fetch_local(limit: int) -> list:
+def _fetch_local(limit):
     with _local_conn() as conn:
         rows = conn.execute(
-            f"SELECT {','.join(FIELDS)} FROM {TABLE} "
+            f"SELECT id,{','.join(FIELDS)} FROM {TABLE} "
             "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
-# ------------------------------------------------------------------ public
-def backend_name(config: dict) -> str:
+def backend_name(config):
     return "supabase" if config else "local"
 
 
-def save_record(record: dict, config: dict) -> tuple:
-    """Save one record. Returns (ok, backend_used, error_or_None).
-
-    If Supabase is configured but unreachable, the record is still kept in
-    the local fallback so an inspection is never lost mid-shift.
-    """
+def save_record(record, config):
+    """Returns (ok, backend_used, error_or_None)."""
     if config:
         try:
-            _save_supabase(config, record)
+            _supabase_request(config, "POST", TABLE, record)
             return True, "supabase", None
         except Exception as exc:
+            # Missing new columns in Supabase table: retry legacy subset.
+            try:
+                _supabase_request(config, "POST", TABLE,
+                                  {k: record.get(k) for k in LEGACY_FIELDS})
+                return True, "supabase", (
+                    "Saved without new history fields; run the updated "
+                    f"SQL in SETUP_DATABASE.md. ({exc})")
+            except Exception:
+                pass
             try:
                 _save_local(record)
                 return True, "local", f"Supabase save failed ({exc}); kept locally."
@@ -162,17 +159,54 @@ def save_record(record: dict, config: dict) -> tuple:
         return False, "none", str(exc)
 
 
-def fetch_records(config: dict, limit: int = 1000) -> tuple:
-    """Return (records_newest_first, backend_used, error_or_None)."""
+def fetch_records(config, limit=1000):
     if config:
         try:
-            return _fetch_supabase(config, limit), "supabase", None
+            query = urllib.parse.urlencode(
+                {"select": "*", "order": "created_at.desc",
+                 "limit": str(limit)})
+            rows = _supabase_request(config, "GET", f"{TABLE}?{query}")
+            return (rows if isinstance(rows, list) else []), "supabase", None
         except Exception as exc:
             try:
-                return _fetch_local(limit), "local", f"Supabase read failed ({exc}); showing local records."
+                return _fetch_local(limit), "local", \
+                    f"Supabase read failed ({exc}); showing local records."
             except Exception:
                 return [], "none", f"Supabase read failed: {exc}"
     try:
         return _fetch_local(limit), "local", None
     except Exception as exc:
         return [], "none", str(exc)
+
+
+def delete_record(config, record_id):
+    """Delete one history row by id (local) / created_at match (Supabase)."""
+    if config:
+        try:
+            q = urllib.parse.urlencode({"id": f"eq.{record_id}"})
+            _supabase_request(config, "DELETE", f"{TABLE}?{q}")
+            return True, "supabase", None
+        except Exception as exc:
+            return False, "supabase", str(exc)
+    try:
+        with _local_conn() as conn:
+            conn.execute(f"DELETE FROM {TABLE} WHERE id=?", (record_id,))
+        return True, "local", None
+    except Exception as exc:
+        return False, "local", str(exc)
+
+
+def clear_records(config):
+    if config:
+        try:
+            _supabase_request(config, "DELETE",
+                              f"{TABLE}?created_at=gte.1970-01-01")
+            return True, "supabase", None
+        except Exception as exc:
+            return False, "supabase", str(exc)
+    try:
+        with _local_conn() as conn:
+            conn.execute(f"DELETE FROM {TABLE}")
+        return True, "local", None
+    except Exception as exc:
+        return False, "local", str(exc)
