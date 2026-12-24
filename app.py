@@ -26,13 +26,17 @@ st.caption("Prototype for Indian manufacturing. Upload a metal surface photo; "
 status = model_status()
 if status["is_demo"]:
     st.warning("**Demo mode — trained model not loaded.** Verdicts come from a "
-               "simple edge-density heuristic, not AI. "
-               f"({status['error']})")
+               "simple edge-density heuristic, not AI.")
+    st.code(str(status.get("error") or "unknown load failure"))
+    if st.button("Retry loading model"):
+        st.rerun()
 else:
     st.success(f"Model: RandomForest defect-type classifier · "
                f"classes: {', '.join(status['classes'])} · "
                "test accuracy 95.19% on NEU defect-type (research benchmark, "
                "not factory line performance)")
+    st.caption(f"Loaded {status.get('model_path')} "
+               f"({status.get('model_size')} bytes) · {status.get('versions')}")
 
 uploaded = st.file_uploader("Upload image(s)", type=["jpg", "jpeg", "png", "bmp", "webp"],
                             accept_multiple_files=True)
